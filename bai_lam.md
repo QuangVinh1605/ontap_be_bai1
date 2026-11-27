@@ -17,11 +17,30 @@ Ghi chú (nếu có):
 
 ### Cách bạn chống bán vượt số ghế khi nhiều người đặt cùng lúc
 
-(2–5 câu: chọn cách nào, vì sao, đã kiểm chứng bằng gì)
+Chọn phương pháp **cập nhật nguyên tử có điều kiện (conditional atomic update)** tại CSDL (`ShowtimeRepository.reserveSeats`: `UPDATE Showtime s SET s.availableSeats = s.availableSeats - :quantity WHERE s.id = :showtimeId AND s.availableSeats >= :quantity`) trong một transaction ngắn (`BookingTxService.tryReserveSeats`), kết hợp với bộ điều phối in-flight trong bộ nhớ (`ShowtimeFlightTracker`) và tách `PaymentGateway.charge` (~80ms) ra hoàn toàn ngoài DB transaction. Cách này vừa đảm bảo không bao giờ trừ âm hoặc bán vượt số ghế trống, vừa không giữ row lock CSDL hay chiếm connection HikariCP suốt 80ms gọi cổng thanh toán gây nghẽn hoặc quá `LOCK_TIMEOUT`. Đồng thời, `ShowtimeFlightTracker` theo dõi số ghế đang chờ thanh toán (`chargingSeats`) để các request hợp lệ đến cùng lúc không bị từ chối `409 NOT_ENOUGH_SEATS` oan trong lúc request khác tạm giữ ghế rồi bị lỗi thanh toán. Ràng buộc `CONSTRAINT chk_showtimes_available_seats CHECK (available_seats >= 0)` trong `schema.sql` tạo thêm lớp bảo vệ trực tiếp ở tầng CSDL. Giải pháp đã được kiểm chứng bằng `BookingConcurrencyTest` dùng `ExecutorService` + `CountDownLatch` (tới 60 luồng đồng thời, hỗn hợp cả request thành công lẫn lỗi thanh toán) và giữ nguyên bất biến `số ghế ban đầu = available_seats + tổng quantity CONFIRMED`.
 
 ### Cách bạn hoàn tác khi thanh toán lỗi
 
+Do bước gọi `PaymentGateway.charge(customerId, totalAmount)` nằm hoàn toàn ngoài DB transaction sau khi đã giữ ghế ở bước `tryReserveSeats`, nếu cổng thanh toán ném `PaymentFailedException` (khi `totalAmount > 1.000.000`) hoặc phát sinh lỗi trước khi lưu đơn, khối `finally` trong `BookingService.create` kiểm tra `confirmed == false` và gọi `BookingTxService.releaseSeats(showtimeId, quantity)` để thực hiện giao dịch bù hoàn trả ghế (`UPDATE Showtime s SET s.availableSeats = s.availableSeats + :quantity WHERE s.id = :showtimeId`). Sau khi DB hoàn ghế xong, `ShowtimeFlightTracker.ShowtimeState.finishCharge(quantity)` mới giảm `chargingSeats`, tăng version và gọi `signalAll()` đánh thức các luồng đang chờ. Bản ghi `Booking` trạng thái `"CONFIRMED"` chỉ được tạo trong `BookingTxService.confirmBooking` khi `charge()` thành công, nên khi thanh toán lỗi không có bản ghi `CONFIRMED` nào tồn tại trong DB, `available_seats` giữ nguyên và `GlobalExceptionHandler` trả về HTTP `402` với mã `"PAYMENT_FAILED"`.
+
 ### Test bạn đã viết (tên lớp, tên test, mỗi test kiểm tra điều gì)
+
+- **`BookingApiTest`** (7 test kiểm tra chức năng, validate, tính tiền và hoàn tác qua `MockMvc`):
+  - `validationFailedWhenFieldsMissingOrQuantityOutOfRange`: kiểm tra thiếu trường (`customerId`, `showtimeId`, `quantity`) hoặc `quantity` ngoài `[1, 10]` (`0`, `-1`, `11`) trả HTTP `400` với `error = "VALIDATION_FAILED"`.
+  - `notFoundWhenCustomerOrShowtimeMissing`: kiểm tra `customerId` hoặc `showtimeId` không tồn tại trả HTTP `404` với `error = "NOT_FOUND"`, không đổi `available_seats`.
+  - `conflictNotEnoughSeatsLeavesDatabaseUnchanged`: kiểm tra đặt vượt số ghế trống trả HTTP `409` với `error = "NOT_ENOUGH_SEATS"`, dữ liệu ghế và `bookings` không đổi.
+  - `standardCustomerSuccessReturns201AllEightFieldsAndDecrementsSeats`: kiểm tra đặt vé hợp lệ trả HTTP `201`, đủ 8 trường JSON đúng định dạng (`paymentRef` dạng `PAY-...`, `createdAt` dạng `yyyy-MM-ddTHH:mm:ss`), lưu `Booking` `CONFIRMED` và trừ đúng `available_seats`.
+  - `goldCustomerReceives10PercentDiscountFlooredToDong`: kiểm tra khách hạng `GOLD` giảm 10% làm tròn xuống tới đồng (cả số lẻ `floor(10001 * 0.9) = 9000` và số chẵn `120000 * 2 * 0.9 = 216000`).
+  - `paymentFailedReturns402AndRestoresSeatsWithNoConfirmedBooking`: kiểm tra tổng tiền > `1.000.000` trả HTTP `402` với `error = "PAYMENT_FAILED"`, hoàn nguyên `available_seats` và không có vé `CONFIRMED` nào được lưu.
+  - `goldDiscountAllowsBookingThatWouldOtherwiseExceedPaymentLimit`: kiểm tra khách `GOLD` đặt 9 vé giá `120.000` (`972.000 <= 1.000.000`) vẫn thanh toán thành công (`201`).
+- **`BookingConcurrencyTest`** (4 test đồng thời đa luồng qua HTTP thật bằng `TestRestTemplate` + `ExecutorService` + `CountDownLatch`):
+  - `concurrent10SeatsMixed20RequestsPreserveInvariantAndReturnExactErrors`: suất chiếu `10` ghế với `20` request đồng thời (`15` hợp lệ `qty=1` + `5` lỗi thanh toán `qty=6`) kiểm tra `available_seats >= 0`, bất biến `10 = remaining + sold`, `paymentRef` khác rỗng, hết ghế trả `409 NOT_ENOUGH_SEATS`, lỗi thanh toán trả `402 PAYMENT_FAILED`.
+  - `concurrentMixedValidAndFailingPaymentsPreserveSeatInvariant`: suất chiếu `12` ghế với `30` luồng đồng thời (`15` hợp lệ `qty=2` + `15` lỗi thanh toán `qty=9`) kiểm tra bán đúng `6` vé (`12` ghế), `available_seats == 0`, không bán vượt ghế.
+  - `validRequestsAreNotRejectedWith409WhenSeatsAreOnlyHeldByFailingRequests`: suất chiếu `20` ghế với `10` luồng lỗi thanh toán (`qty=9`) và `5` luồng hợp lệ (`qty=2`) chạy song song, xác nhận cả `5` request hợp lệ đều đặt thành công `201` (không bị `409` oan) và `10` request lỗi nhận `402 PAYMENT_FAILED`.
+  - `highConcurrencySameShowtimeDoesNotTimeoutOrOversell`: `60` luồng đặt đồng thời (`qty=1`) vào suất chiếu `50` ghế, xác nhận đúng `50` vé `201`, `10` request `409 NOT_ENOUGH_SEATS`, `available_seats == 0`, không nghẽn lock timeout.
+
+*(Toàn bộ 13 test gồm 2 test trong `TuKiemTraTest`, 7 test trong `BookingApiTest` và 4 test trong `BookingConcurrencyTest` đều pass khi chạy `mvn test`.)*
+
 
 ### Nhật ký dùng AI
 
